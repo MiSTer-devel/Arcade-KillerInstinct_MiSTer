@@ -843,24 +843,11 @@ module ki_memory_bridge (
   end
 
 `ifndef SYNTHESIS
-  // A line write to an address the burst path cannot take would fall through
-  // to the ordinary single-write path and go out as 64 bits, losing 24 of its
-  // 32 bytes. The data cache only ever writes back cached memory, so this
-  // cannot happen - but it would be silent if it did.
-  //
-  // Address-only, and deliberately NOT the active_* signals line_req uses:
-  // those follow whichever request is PENDING, so an earlier framebuffer or
-  // I/O request in flight would make this fire on a perfectly good
-  // write-back. line_req's other term - cpu_turn, which cpu_hold defers - is
-  // a deferral, not an error.
-  //
-  // The framebuffer is not on this list: FB_LINE_WRITE takes a line written
-  // back into it, which a cached framebuffer produces on every dirty line.
+  // A line write is a write. Its address may be anything: SDRAM RAM takes the
+  // burst path, a framebuffer page FB_LINE_WRITE, and anywhere else drops it.
   always_ff @(posedge clk) begin
-    if (!reset && cpu_request && cpu_line_write &&
-        (cpu_rnw || !is_memory_address(cpu_address) ||
-         is_boot_address(cpu_address))) begin
-      $error("bridge: line write to %08h that the burst path cannot take", cpu_address);
+    if (!reset && cpu_request && cpu_line_write && cpu_rnw) begin
+      $error("bridge: a line write marked as a read, at %08h", cpu_address);
       $fatal(1);
     end
   end
@@ -1166,6 +1153,19 @@ module ki_memory_bridge (
             state           <= FB_LINE_WRITE;
             debug_write_count     <= debug_write_count + 32'd4;
             debug_low_write_count <= debug_low_write_count + 32'd4;
+          end else if (cpu_turn && active_line_write) begin
+            // A whole line for an address that is neither SDRAM RAM nor a
+            // framebuffer page: nothing stores it, so it is acknowledged and
+            // dropped, as a single store there is below. The data cache does
+            // write such lines back. A cached store anywhere the board decodes
+            // no memory - KI1's end credits make one every other frame, a sw
+            // to 0x88900000, past main RAM's one-MiB alias - allocates a line
+            // and dirties it, and its write-back comes here when the line is
+            // evicted, or at the latest when the cache is flushed. Anything
+            // gathered has gone out first: a line write is never
+            // wb_gather_ok, so wb_flush_needed is taken before this.
+            cpu_pending <= 1'b0;
+            cpu_done    <= 1'b1;
           end else if (wb_gather_ok) begin
             // While the board's bus would still be busy with the stores
             // before it (wb_debt), the store waits, and nothing else starts.
@@ -1224,19 +1224,10 @@ module ki_memory_bridge (
               end
             end
           end else if (cpu_turn && !active_line_write) begin
-            // !active_line_write: a whole-line write belongs to the burst path
-            // above and nowhere else. Without this it could be served here as
-            // an ordinary 64-bit write - storing 8 of its 32 bytes and
-            // acknowledging - if line_req ever refused it. It cannot: the data
-            // cache only writes back cached memory. But the failure mode
-            // matters, so make it a stall the assertion below names rather
-            // than silent corruption.
-            //
-            // In simulation, every condition that could reach this branch with
-            // a line write - an address line_req refuses - trips that
-            // assertion first. The term earns its place in hardware, where
-            // there is no assertion and a stall is diagnosable where lost bytes
-            // are not.
+            // !active_line_write: a whole-line write is taken above - by the
+            // burst path, the framebuffer's line path or the drop - and never
+            // here, where it would be served as an ordinary 64-bit write,
+            // storing 8 of its 32 bytes.
             operation_address <= active_address;
             operation_req64 <= active_req64;
             operation_write_mask <= active_write_mask;
